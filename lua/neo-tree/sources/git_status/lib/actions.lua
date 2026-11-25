@@ -1,6 +1,18 @@
 local M = {}
 local queues = {}
 
+M.is_pending = function(root)
+  return queues[root] ~= nil
+end
+
+M.after_pending = function(root, callback)
+  local queue = queues[root]
+  if queue then
+    queue.callbacks = queue.callbacks or {}
+    queue.callbacks[#queue.callbacks + 1] = callback
+  end
+end
+
 -- Serialize index writes per worktree. Keymaps capture paths now, never the cursor later.
 M.enqueue = function(state, action, all, selected_nodes)
   local paths = {}
@@ -32,8 +44,15 @@ M.enqueue = function(state, action, all, selected_nodes)
   if not queue then
     queue = { pending = {} }
     queues[root] = queue
+    require("neo-tree.sources.git_status.lib.watch").pause(root)
   end
   queue.pending[#queue.pending + 1] = { action = action, paths = paths, all = all }
+  local items = require("neo-tree.sources.git_status.lib.items")
+  require("neo-tree.sources.manager")._for_each_state("git_status", function(target)
+    if target.path == root then
+      items.apply_action(target, action, paths, all)
+    end
+  end)
 
   if queue.running or queue.scheduled then
     return
@@ -46,8 +65,13 @@ M.enqueue = function(state, action, all, selected_nodes)
       if not entry then
         queue.running = false
         queues[root] = nil
-        -- One refresh after the burst; errors are reconciled against actual Git state too.
-        require("neo-tree.events").fire_event(require("neo-tree.events").GIT_EVENT)
+        require("neo-tree.sources.git_status.lib.watch").resume(root)
+        if queue.failed then
+          require("neo-tree.events").fire_event(require("neo-tree.events").GIT_EVENT)
+        end
+        for _, callback in ipairs(queue.callbacks or {}) do
+          callback()
+        end
         return
       end
       queue.running = true
@@ -59,14 +83,20 @@ M.enqueue = function(state, action, all, selected_nodes)
         vim.list_extend(cmd, { "rm", "--cached", "-r", "-f", "--ignore-unmatch" })
       end
       local function run(args, callback)
-        vim.system(args, { text = true }, function(result)
+        local ok, err = pcall(vim.system, args, { text = true }, function(result)
           vim.schedule(function()
             if result.code ~= 0 then
+              queue.failed = true
               vim.notify(result.stderr or "Git action failed", vim.log.levels.ERROR)
             end
             callback()
           end)
         end)
+        if not ok then
+          queue.failed = true
+          vim.notify(tostring(err), vim.log.levels.ERROR)
+          callback()
+        end
       end
       local function execute()
         cmd[#cmd + 1] = "--"
@@ -74,14 +104,24 @@ M.enqueue = function(state, action, all, selected_nodes)
         run(cmd, next_action)
       end
       if entry.action == "unstage" then
-        vim.system({ "git", "-C", root, "rev-parse", "--verify", "HEAD" }, {}, function(result)
-          vim.schedule(function()
-            if result.code == 0 then
-              cmd = { "git", "-C", root, "reset", "-q", "HEAD" }
-            end
-            execute()
-          end)
-        end)
+        local ok, err = pcall(
+          vim.system,
+          { "git", "-C", root, "rev-parse", "--verify", "HEAD" },
+          {},
+          function(result)
+            vim.schedule(function()
+              if result.code == 0 then
+                cmd = { "git", "-C", root, "reset", "-q", "HEAD" }
+              end
+              execute()
+            end)
+          end
+        )
+        if not ok then
+          queue.failed = true
+          vim.notify(tostring(err), vim.log.levels.ERROR)
+          next_action()
+        end
       else
         execute()
       end

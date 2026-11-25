@@ -3,6 +3,7 @@ local events = require("neo-tree.events")
 local log = require("neo-tree.log")
 local uv = vim.uv or vim.loop
 local watched = {}
+local paused = {}
 local M = {}
 
 local function stop(state)
@@ -15,6 +16,10 @@ local function stop(state)
 end
 
 M.watch = function(state, directory)
+  if paused[state.path] then
+    paused[state.path][state] = directory
+    return
+  end
   if watched[state] and watched[state].directory == directory then
     return
   end
@@ -45,6 +50,27 @@ M.watch = function(state, directory)
   watched[state] = { directory = directory, handle = handle }
 end
 
+-- Ignore our own index notifications while optimistic actions are queued.
+M.pause = function(root)
+  paused[root] = {}
+  for state, watcher in pairs(watched) do
+    if state.path == root then
+      paused[root][state] = watcher.directory
+      stop(state)
+    end
+  end
+end
+
+M.resume = function(root)
+  local states = paused[root] or {}
+  paused[root] = nil
+  for state, directory in pairs(states) do
+    if not state.disposed and state.path == root and renderer.tree_is_visible(state) then
+      M.watch(state, directory)
+    end
+  end
+end
+
 M.stop_hidden = function()
   for state in pairs(watched) do
     if state.disposed or not renderer.tree_is_visible(state) then
@@ -54,6 +80,7 @@ M.stop_hidden = function()
 end
 
 M.stop_all = function()
+  paused = {}
   for state in pairs(watched) do
     stop(state)
   end

@@ -163,6 +163,12 @@ describe("Git status sections and queued index writes", function()
         end, 10),
         "rename original path was not unstaged"
       )
+      assert(
+        vim.wait(5000, function()
+          return not actions.is_pending(root)
+        end, 10),
+        "rename unstage did not finish"
+      )
       assert(git("diff", "--cached", "--name-only") == "", "rename left staged paths behind")
       -- Changes from a separate Git process must refresh without explicit events.
       git("add", "-A")

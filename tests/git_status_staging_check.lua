@@ -32,7 +32,12 @@ local function id(group, path)
   return "git_status:" .. group .. ":" .. root .. (path and "/" .. path or "")
 end
 local function wait_for(predicate)
-  assert(vim.wait(5000, predicate, 10), "Timed out waiting for Git status")
+  assert(
+    vim.wait(5000, function()
+      return not require("neo-tree.sources.git_status.lib.actions").is_pending(root) and predicate()
+    end, 10),
+    "Timed out waiting for Git status"
+  )
 end
 local function node(group, path)
   return state.tree and state.tree:get_node(id(group, path))

@@ -82,6 +82,7 @@ local preserve_selection = function(state, roots)
 end
 
 M.render = function(state, entries)
+  state.git_status_entries = entries
   local roots = {}
   -- Defaults apply on every draw, so adding folders here during refresh would
   -- reopen directories the user explicitly collapsed.
@@ -151,12 +152,82 @@ M.render = function(state, entries)
   renderer.show_nodes(roots, state)
 end
 
+-- Predict the requested index change without waiting for Git or rescanning.
+M.apply_action = function(state, action, paths, all)
+  if not state.git_status_entries then
+    return
+  end
+  local matches = function(entry)
+    for _, path in ipairs(paths) do
+      for _, candidate in ipairs({ entry.path, entry.original_path }) do
+        if candidate == path or vim.startswith(candidate, path .. "/") then
+          return true
+        end
+      end
+    end
+    return all
+  end
+  local entries = {}
+  for _, original in ipairs(state.git_status_entries) do
+    local entry = vim.deepcopy(original)
+    if matches(entry) then
+      local x, y = entry.status:sub(1, 1), entry.status:sub(2, 2)
+      if action == "stage" then
+        if entry.status == "??" or x == "A" then
+          x = y == "D" and " " or "A"
+        elseif parser.status_code_is_conflict(x, y) then
+          x = y == "D" and "D" or "M"
+        elseif (x == "R" or x == "C") and y ~= "D" then
+          -- Further edits do not remove the staged rename/copy identity.
+        elseif changed(y) then
+          x = y
+        end
+        entry.status = x .. " "
+      elseif changed(x) then
+        if x == "R" or x == "C" then
+          if x == "R" and entry.original_path then
+            entries[#entries + 1] = { path = entry.original_path, status = " D" }
+          end
+          entry.status = y == "D" and "  " or "??"
+          entry.original_path = nil
+        elseif x == "A" then
+          entry.status = y == "D" and "  " or "??"
+        else
+          entry.status = " " .. (changed(y) and y or x)
+        end
+      end
+    end
+    if entry.status ~= "  " then
+      entries[#entries + 1] = entry
+    end
+  end
+  -- Discard status scans started before this intent was drawn.
+  state.git_status_scan = (state.git_status_scan or 0) + 1
+  if renderer.tree_is_visible(state) then
+    M.render(state, entries)
+  else
+    state.git_status_entries = entries
+    state.dirty = true
+  end
+end
+
 M.get_git_status = function(state, callback)
+  local actions = require("neo-tree.sources.git_status.lib.actions")
+  if actions.is_pending(state.path) then
+    if type(callback) == "function" then
+      actions.after_pending(state.path, function()
+        M.get_git_status(state, callback)
+      end)
+    end
+    return
+  end
   renderer.acquire_window(state)
   state.git_status_scan = (state.git_status_scan or 0) + 1
   local scan = state.git_status_scan
   local function current()
-    return scan == state.git_status_scan and renderer.tree_is_visible(state)
+    return scan == state.git_status_scan
+      and not actions.is_pending(state.path)
+      and renderer.tree_is_visible(state)
   end
   local function status(root)
     if not current() then
